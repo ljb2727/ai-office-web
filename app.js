@@ -464,6 +464,17 @@
     renderRoomFeed(state.feedItems);
   });
 
+  function enterSubmit(input, form) {
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        form.requestSubmit();
+      }
+    });
+  }
+  enterSubmit(el.directiveInput, el.directiveForm);
+  enterSubmit(el.roomInput, el.roomForm);
+
   // Boot
   const savedToken = getSessionToken();
   if (savedToken) {
