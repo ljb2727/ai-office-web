@@ -21,7 +21,9 @@
     hiddenSnapshot: null,
     feedItems: [],
     directiveTimer: null,
-    roomTimer: null
+    roomTimer: null,
+    sendingDirective: false,
+    sendingRoom: false
   };
 
   if (![4, 6, 8].includes(state.meetingTurns)) {
@@ -34,6 +36,7 @@
     gSigninBtn: document.getElementById("g-signin-btn"),
     workspace: document.getElementById("workspace"),
     userEmail: document.getElementById("user-email"),
+    brandDot: document.getElementById("brand-dot"),
     statusLine: document.getElementById("status-line"),
     logoutBtn: document.getElementById("logout-btn"),
     tabDirective: document.getElementById("tab-directive"),
@@ -42,6 +45,7 @@
     panelRoom: document.getElementById("panel-room"),
     directiveForm: document.getElementById("directive-form"),
     directiveInput: document.getElementById("directive-input"),
+    directiveSendBtn: document.getElementById("directive-send-btn"),
     directiveList: document.getElementById("directive-list"),
     directiveRefreshBtn: document.getElementById("directive-refresh-btn"),
     roomClearBtn: document.getElementById("room-clear-btn"),
@@ -120,9 +124,11 @@
     if (hasPending) {
       el.statusLine.textContent = "다음 답변을 기다려요";
       el.statusLine.classList.add("waiting");
+      if (el.brandDot) el.brandDot.classList.add("waiting");
     } else {
       el.statusLine.textContent = "대기 중인 항목 없음 · 실시간 동기화 중";
       el.statusLine.classList.remove("waiting");
+      if (el.brandDot) el.brandDot.classList.remove("waiting");
     }
   }
 
@@ -143,7 +149,7 @@
         "자동 회의 주제를 입력하세요 (총 " + state.meetingTurns + "턴 · 메타 뮤즈 시작)...";
     } else {
       el.composerGuide.textContent = "1회 질문 모드: 입력한 내용을 에이전트 채팅방에 바로 올립니다.";
-      el.roomInput.placeholder = "에이전트에게 보낼 1회 질문을 입력하세요...";
+      el.roomInput.placeholder = "에이전트에게 보낼 1회 질문을 입력하세요... (Enter 전송)";
     }
 
     sessionStorage.setItem(KEYS.MEETING_MODE, state.meetingMode);
@@ -209,7 +215,7 @@
     avatar.className =
       "avatar " +
       (speaker === "user" ? "avatar-user" : speaker === "pickle" ? "avatar-pickle" : "avatar-muse");
-    avatar.textContent = speaker === "user" ? "나" : speaker === "pickle" ? "ㅍ" : "M";
+    avatar.textContent = speaker === "user" ? "나" : speaker === "pickle" ? "P" : "M";
 
     const col = document.createElement("div");
     col.className = "msg-col";
@@ -257,7 +263,7 @@
     el.chatFeed.innerHTML = "";
 
     if (!visible.length) {
-      el.chatFeed.innerHTML = '<div class="empty-state">에이전트 채팅방에 대화가 없어요. 아래에서 질문이나 자동 회의를 시작해 보세요.</div>';
+      el.chatFeed.innerHTML = '<div class="empty-state">에이전트 채팅방에 대화가 없어요.<br />아래에서 질문이나 자동 회의를 시작해 보세요.</div>';
       return;
     }
 
@@ -267,13 +273,13 @@
       const maxTurns = it.max_turns || 1;
 
       if (isMeeting && turnIdx >= 2) {
-        const targetName = it.source === "pickle" ? "피클AI" : "메타 뮤즈";
+        const targetName = it.source === "pickle" ? "피클 AI" : "메타 뮤즈";
         const badgeRow = document.createElement("div");
         badgeRow.className = "relay-badge-row";
         const badge = document.createElement("div");
         badge.className = "relay-badge";
         badge.textContent =
-          "🤝 회의 " + turnIdx + "/" + maxTurns + " · " + targetName + "에게 전달 중";
+          "회의 " + turnIdx + "/" + maxTurns + " · " + targetName + "에게 전달 중";
         badgeRow.appendChild(badge);
         el.chatFeed.appendChild(badgeRow);
       } else {
@@ -332,6 +338,10 @@
     el.tabRoom.setAttribute("aria-selected", String(!isDir));
     el.panelDirective.hidden = !isDir;
     el.panelRoom.hidden = isDir;
+    if (!isDir) {
+      el.chatFeed.scrollTop = el.chatFeed.scrollHeight;
+      el.roomInput.focus();
+    }
   }
 
   async function handleGoogleCredential(response) {
@@ -371,9 +381,41 @@
       callback: handleGoogleCredential
     });
     window.google.accounts.id.renderButton(el.gSigninBtn, {
-      theme: "outline",
+      theme: "filled_black",
+      shape: "pill",
       size: "large",
       width: 280
+    });
+  }
+
+  function autoResizeTextarea(textarea) {
+    textarea.style.height = "auto";
+    const nextHeight = Math.min(textarea.scrollHeight, 140);
+    textarea.style.height = Math.max(nextHeight, 44) + "px";
+  }
+
+  function submitFormProgrammatically(form) {
+    if (typeof form.requestSubmit === "function") {
+      form.requestSubmit();
+    } else {
+      form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    }
+  }
+
+  function bindEnterSubmit(input, form) {
+    let composing = false;
+    input.addEventListener("compositionstart", () => {
+      composing = true;
+    });
+    input.addEventListener("compositionend", () => {
+      composing = false;
+    });
+    input.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" || e.shiftKey) return;
+      if (composing || e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      if (!input.value.trim()) return;
+      submitFormProgrammatically(form);
     });
   }
 
@@ -393,8 +435,12 @@
 
   el.directiveForm.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (state.sendingDirective) return;
     const text = el.directiveInput.value.trim();
     if (!text) return;
+
+    state.sendingDirective = true;
+    el.directiveSendBtn.disabled = true;
     el.directiveInput.value = "";
     try {
       await apiFetch("/api/muse-chat/send", {
@@ -407,7 +453,12 @@
       });
       await syncFeed();
     } catch (err) {
+      el.directiveInput.value = text;
       alert(err.message);
+    } finally {
+      state.sendingDirective = false;
+      el.directiveSendBtn.disabled = false;
+      el.directiveInput.focus();
     }
   });
 
@@ -428,11 +479,19 @@
     });
   });
 
+  el.roomInput.addEventListener("input", () => autoResizeTextarea(el.roomInput));
+
   el.roomForm.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (state.sendingRoom) return;
     const text = el.roomInput.value.trim();
     if (!text) return;
+
+    state.sendingRoom = true;
+    el.roomSendBtn.disabled = true;
     el.roomInput.value = "";
+    autoResizeTextarea(el.roomInput);
+
     const turns = state.meetingMode === "meeting" ? state.meetingTurns : 1;
     try {
       await apiFetch("/api/muse-chat/send", {
@@ -446,7 +505,13 @@
       });
       await syncFeed();
     } catch (err) {
+      el.roomInput.value = text;
+      autoResizeTextarea(el.roomInput);
       alert(err.message);
+    } finally {
+      state.sendingRoom = false;
+      el.roomSendBtn.disabled = false;
+      el.roomInput.focus();
     }
   });
 
@@ -464,16 +529,8 @@
     renderRoomFeed(state.feedItems);
   });
 
-  function enterSubmit(input, form) {
-    input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
-        e.preventDefault();
-        form.requestSubmit();
-      }
-    });
-  }
-  enterSubmit(el.directiveInput, el.directiveForm);
-  enterSubmit(el.roomInput, el.roomForm);
+  bindEnterSubmit(el.directiveInput, el.directiveForm);
+  bindEnterSubmit(el.roomInput, el.roomForm);
 
   // Boot
   const savedToken = getSessionToken();
