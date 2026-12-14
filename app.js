@@ -1,0 +1,478 @@
+(function () {
+  "use strict";
+
+  const CFG = window.AI_OFFICE_CONFIG || {};
+  const API_BASE = (CFG.RELAY_API_BASE || "").replace(/\/+$/, "");
+  const CLIENT_ID = CFG.GOOGLE_CLIENT_ID || "";
+
+  const KEYS = {
+    SESSION_TOKEN: "ai_office_session_token",
+    USER: "ai_office_user",
+    MEETING_MODE: "ai_office_meeting_mode",
+    MEETING_TURNS: "ai_office_meeting_turns"
+  };
+
+  let state = {
+    activeTab: "directive",
+    directiveTarget: "agent-room",
+    meetingMode: sessionStorage.getItem(KEYS.MEETING_MODE) === "meeting" ? "meeting" : "single",
+    meetingTurns: parseInt(sessionStorage.getItem(KEYS.MEETING_TURNS) || "4", 10) || 4,
+    hiddenIds: new Set(),
+    hiddenSnapshot: null,
+    feedItems: [],
+    directiveTimer: null,
+    roomTimer: null
+  };
+
+  if (![4, 6, 8].includes(state.meetingTurns)) {
+    state.meetingTurns = 4;
+  }
+
+  const el = {
+    loginGate: document.getElementById("login-gate"),
+    loginError: document.getElementById("login-error"),
+    gSigninBtn: document.getElementById("g-signin-btn"),
+    workspace: document.getElementById("workspace"),
+    userEmail: document.getElementById("user-email"),
+    statusLine: document.getElementById("status-line"),
+    logoutBtn: document.getElementById("logout-btn"),
+    tabDirective: document.getElementById("tab-directive"),
+    tabRoom: document.getElementById("tab-room"),
+    panelDirective: document.getElementById("panel-directive"),
+    panelRoom: document.getElementById("panel-room"),
+    directiveForm: document.getElementById("directive-form"),
+    directiveInput: document.getElementById("directive-input"),
+    directiveList: document.getElementById("directive-list"),
+    directiveRefreshBtn: document.getElementById("directive-refresh-btn"),
+    roomClearBtn: document.getElementById("room-clear-btn"),
+    roomRestoreBtn: document.getElementById("room-restore-btn"),
+    chatFeed: document.getElementById("chat-feed"),
+    modeSingleBtn: document.getElementById("mode-single-btn"),
+    modeMeetingBtn: document.getElementById("mode-meeting-btn"),
+    turnsPills: document.getElementById("turns-pills"),
+    composerGuide: document.getElementById("composer-guide"),
+    roomForm: document.getElementById("room-form"),
+    roomInput: document.getElementById("room-input"),
+    roomSendBtn: document.getElementById("room-send-btn")
+  };
+
+  function getSessionToken() {
+    return sessionStorage.getItem(KEYS.SESSION_TOKEN) || "";
+  }
+
+  function logout(reason) {
+    sessionStorage.removeItem(KEYS.SESSION_TOKEN);
+    sessionStorage.removeItem(KEYS.USER);
+    stopPolling();
+    el.workspace.hidden = true;
+    el.loginGate.hidden = false;
+    if (reason) {
+      el.loginError.textContent = reason;
+      el.loginError.hidden = false;
+    } else {
+      el.loginError.hidden = true;
+    }
+  }
+
+  async function apiFetch(path, options) {
+    const token = getSessionToken();
+    if (!token) {
+      logout();
+      throw new Error("No session token");
+    }
+    const headers = Object.assign(
+      { "Content-Type": "application/json", Authorization: "Bearer " + token },
+      (options && options.headers) || {}
+    );
+    const res = await fetch(API_BASE + path, Object.assign({}, options, { headers }));
+    if (res.status === 401) {
+      logout("세션이 만료되었거나 인증이 필요합니다. 다시 로그인해 주세요.");
+      throw new Error("Unauthorized");
+    }
+    if (!res.ok) {
+      let detail = "요청 실패 (" + res.status + ")";
+      try {
+        const errData = await res.json();
+        if (errData && errData.detail) detail = String(errData.detail);
+      } catch (_) {}
+      throw new Error(detail);
+    }
+    return res.json();
+  }
+
+  function formatTime(iso) {
+    if (!iso) return "";
+    try {
+      const d = new Date(iso);
+      return d.toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" });
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function stripFirstTurnPrefix(text) {
+    if (!text) return "";
+    return text.replace(/^\[자동 회의\s+\d+\/\d+\]\s*[^:\n]*:\s*/m, "").replace(/^\[자동 회의\s+\d+\/\d+\]\s*/m, "");
+  }
+
+  function setStatusLine(items) {
+    const hasPending = items.some((it) => it.status === "pending");
+    if (hasPending) {
+      el.statusLine.textContent = "다음 답변을 기다려요";
+      el.statusLine.classList.add("waiting");
+    } else {
+      el.statusLine.textContent = "대기 중인 항목 없음 · 실시간 동기화 중";
+      el.statusLine.classList.remove("waiting");
+    }
+  }
+
+  function updateComposerUI() {
+    const isMeeting = state.meetingMode === "meeting";
+    el.modeSingleBtn.classList.toggle("active", !isMeeting);
+    el.modeMeetingBtn.classList.toggle("active", isMeeting);
+    el.turnsPills.hidden = !isMeeting;
+
+    document.querySelectorAll(".turn-pill").forEach((btn) => {
+      btn.classList.toggle("active", parseInt(btn.dataset.turns, 10) === state.meetingTurns);
+    });
+
+    if (isMeeting) {
+      el.composerGuide.textContent =
+        "자동 회의 모드 (" + state.meetingTurns + "턴): 메타 뮤즈 ↔ 피클 AI가 번갈아 " + state.meetingTurns + "턴 동안 논의합니다.";
+      el.roomInput.placeholder =
+        "자동 회의 주제를 입력하세요 (총 " + state.meetingTurns + "턴 · 메타 뮤즈 시작)...";
+    } else {
+      el.composerGuide.textContent = "1회 질문 모드: 입력한 내용을 에이전트 채팅방에 바로 올립니다.";
+      el.roomInput.placeholder = "에이전트에게 보낼 1회 질문을 입력하세요...";
+    }
+
+    sessionStorage.setItem(KEYS.MEETING_MODE, state.meetingMode);
+    sessionStorage.setItem(KEYS.MEETING_TURNS, String(state.meetingTurns));
+  }
+
+  function renderDirectives(items) {
+    const singleItems = items.filter((it) => !it.meeting_id).slice().reverse();
+    if (!singleItems.length) {
+      el.directiveList.innerHTML = '<div class="empty-state">아직 보낸 지시가 없어요.</div>';
+      return;
+    }
+
+    el.directiveList.innerHTML = "";
+    const toAck = [];
+
+    singleItems.forEach((it) => {
+      const card = document.createElement("div");
+      card.className = "directive-item";
+
+      const meta = document.createElement("div");
+      meta.className = "directive-meta";
+      const targetLabel = it.source === "pickle" ? "피클 AI" : "메타 뮤즈";
+      const statusBadge =
+        it.status === "done"
+          ? '<span class="badge badge-done">답변 완료</span>'
+          : '<span class="badge badge-pending">대기 중</span>';
+      meta.innerHTML = "<span>대상: " + targetLabel + " · " + formatTime(it.created_at) + "</span>" + statusBadge;
+
+      const q = document.createElement("div");
+      q.className = "directive-q";
+      q.textContent = it.message;
+
+      card.appendChild(meta);
+      card.appendChild(q);
+
+      if (it.status === "done" && it.reply) {
+        const a = document.createElement("div");
+        a.className = "directive-a";
+        a.textContent = it.reply;
+        card.appendChild(a);
+        if (!it.acked) {
+          toAck.push(it.id);
+        }
+      }
+
+      el.directiveList.appendChild(card);
+    });
+
+    if (toAck.length) {
+      apiFetch("/api/muse-chat/ack", {
+        method: "POST",
+        body: JSON.stringify({ ids: toAck })
+      }).catch(() => {});
+    }
+  }
+
+  function createAgentBubble(speaker, text, timeStr, item) {
+    const row = document.createElement("div");
+    row.className = speaker === "user" ? "msg-row right" : "msg-row left";
+
+    const avatar = document.createElement("div");
+    avatar.className =
+      "avatar " +
+      (speaker === "user" ? "avatar-user" : speaker === "pickle" ? "avatar-pickle" : "avatar-muse");
+    avatar.textContent = speaker === "user" ? "나" : speaker === "pickle" ? "ㅍ" : "M";
+
+    const col = document.createElement("div");
+    col.className = "msg-col";
+
+    const head = document.createElement("div");
+    head.className = "sender-head";
+    const name = document.createElement("span");
+    name.className = "sender-name";
+    name.textContent = speaker === "user" ? "정빈님" : speaker === "pickle" ? "피클 AI" : "메타 뮤즈";
+    head.appendChild(name);
+
+    if (item && item.meeting_id) {
+      const mBadge = document.createElement("span");
+      mBadge.className = "badge badge-meeting";
+      mBadge.textContent = "회의 " + item.turn_index + "/" + item.max_turns;
+      head.appendChild(mBadge);
+    }
+
+    const bubble = document.createElement("div");
+    bubble.className =
+      "bubble " +
+      (speaker === "user" ? "bubble-user" : speaker === "pickle" ? "bubble-pickle" : "bubble-muse");
+    bubble.textContent = text;
+
+    const timeEl = document.createElement("span");
+    timeEl.className = "msg-time";
+    timeEl.textContent = timeStr;
+
+    col.appendChild(head);
+    col.appendChild(bubble);
+    col.appendChild(timeEl);
+
+    if (speaker === "user") {
+      row.appendChild(col);
+      row.appendChild(avatar);
+    } else {
+      row.appendChild(avatar);
+      row.appendChild(col);
+    }
+    return row;
+  }
+
+  function renderRoomFeed(items) {
+    const visible = items.filter((it) => !state.hiddenIds.has(it.id));
+    el.chatFeed.innerHTML = "";
+
+    if (!visible.length) {
+      el.chatFeed.innerHTML = '<div class="empty-state">에이전트 채팅방에 대화가 없어요. 아래에서 질문이나 자동 회의를 시작해 보세요.</div>';
+      return;
+    }
+
+    visible.forEach((it) => {
+      const isMeeting = Boolean(it.meeting_id);
+      const turnIdx = it.turn_index || 1;
+      const maxTurns = it.max_turns || 1;
+
+      if (isMeeting && turnIdx >= 2) {
+        const targetName = it.source === "pickle" ? "피클AI" : "메타 뮤즈";
+        const badgeRow = document.createElement("div");
+        badgeRow.className = "relay-badge-row";
+        const badge = document.createElement("div");
+        badge.className = "relay-badge";
+        badge.textContent =
+          "🤝 회의 " + turnIdx + "/" + maxTurns + " · " + targetName + "에게 전달 중";
+        badgeRow.appendChild(badge);
+        el.chatFeed.appendChild(badgeRow);
+      } else {
+        const userText = isMeeting ? stripFirstTurnPrefix(it.message) : it.message;
+        el.chatFeed.appendChild(createAgentBubble("user", userText, formatTime(it.created_at), it));
+      }
+
+      if (it.status === "done" && it.reply) {
+        const responder = it.source === "pickle" ? "pickle" : "muse";
+        el.chatFeed.appendChild(createAgentBubble(responder, it.reply, formatTime(it.replied_at), it));
+      }
+    });
+
+    el.chatFeed.scrollTop = el.chatFeed.scrollHeight;
+  }
+
+  async function syncFeed() {
+    try {
+      const data = await apiFetch("/api/agent-chat/feed", { method: "GET" });
+      const items = Array.isArray(data.items) ? data.items : [];
+      state.feedItems = items;
+      setStatusLine(items);
+      renderDirectives(items);
+      renderRoomFeed(items);
+    } catch (_) {}
+  }
+
+  function startPolling() {
+    stopPolling();
+    syncFeed();
+    state.directiveTimer = setInterval(syncFeed, 25000);
+    state.roomTimer = setInterval(syncFeed, 28000);
+  }
+
+  function stopPolling() {
+    if (state.directiveTimer) clearInterval(state.directiveTimer);
+    if (state.roomTimer) clearInterval(state.roomTimer);
+    state.directiveTimer = null;
+    state.roomTimer = null;
+  }
+
+  function enterWorkspace(user) {
+    el.loginGate.hidden = true;
+    el.workspace.hidden = false;
+    el.userEmail.textContent = (user && user.email) || "";
+    updateComposerUI();
+    startPolling();
+  }
+
+  function switchTab(tab) {
+    state.activeTab = tab;
+    const isDir = tab === "directive";
+    el.tabDirective.classList.toggle("active", isDir);
+    el.tabRoom.classList.toggle("active", !isDir);
+    el.tabDirective.setAttribute("aria-selected", String(isDir));
+    el.tabRoom.setAttribute("aria-selected", String(!isDir));
+    el.panelDirective.hidden = !isDir;
+    el.panelRoom.hidden = isDir;
+  }
+
+  async function handleGoogleCredential(response) {
+    el.loginError.hidden = true;
+    try {
+      const res = await fetch(API_BASE + "/api/auth/google", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id_token: response.credential })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || "로그인에 실패했습니다.");
+      }
+      const data = await res.json();
+      sessionStorage.setItem(KEYS.SESSION_TOKEN, data.session_token);
+      sessionStorage.setItem(KEYS.USER, JSON.stringify(data.user || {}));
+      enterWorkspace(data.user || {});
+    } catch (err) {
+      el.loginError.textContent = err.message || "로그인 중 오류가 발생했습니다.";
+      el.loginError.hidden = false;
+    }
+  }
+
+  function initGoogleButton() {
+    if (!window.google || !window.google.accounts || !window.google.accounts.id) {
+      setTimeout(initGoogleButton, 300);
+      return;
+    }
+    if (!CLIENT_ID || CLIENT_ID.startsWith("YOUR_GOOGLE_CLIENT_ID")) {
+      el.loginError.textContent = "config.js에 GOOGLE_CLIENT_ID를 설정해 주세요.";
+      el.loginError.hidden = false;
+      return;
+    }
+    window.google.accounts.id.initialize({
+      client_id: CLIENT_ID,
+      callback: handleGoogleCredential
+    });
+    window.google.accounts.id.renderButton(el.gSigninBtn, {
+      theme: "outline",
+      size: "large",
+      width: 280
+    });
+  }
+
+  // Event bindings
+  el.tabDirective.addEventListener("click", () => switchTab("directive"));
+  el.tabRoom.addEventListener("click", () => switchTab("room"));
+  el.logoutBtn.addEventListener("click", () => logout());
+  el.directiveRefreshBtn.addEventListener("click", syncFeed);
+
+  document.querySelectorAll(".pill-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".pill-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.directiveTarget = btn.dataset.target;
+    });
+  });
+
+  el.directiveForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const text = el.directiveInput.value.trim();
+    if (!text) return;
+    el.directiveInput.value = "";
+    try {
+      await apiFetch("/api/muse-chat/send", {
+        method: "POST",
+        body: JSON.stringify({
+          message: text,
+          source: state.directiveTarget,
+          meeting_turns: 1
+        })
+      });
+      await syncFeed();
+    } catch (err) {
+      alert(err.message);
+    }
+  });
+
+  el.modeSingleBtn.addEventListener("click", () => {
+    state.meetingMode = "single";
+    updateComposerUI();
+  });
+
+  el.modeMeetingBtn.addEventListener("click", () => {
+    state.meetingMode = "meeting";
+    updateComposerUI();
+  });
+
+  document.querySelectorAll(".turn-pill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.meetingTurns = parseInt(btn.dataset.turns, 10) || 4;
+      updateComposerUI();
+    });
+  });
+
+  el.roomForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const text = el.roomInput.value.trim();
+    if (!text) return;
+    el.roomInput.value = "";
+    const turns = state.meetingMode === "meeting" ? state.meetingTurns : 1;
+    try {
+      await apiFetch("/api/muse-chat/send", {
+        method: "POST",
+        body: JSON.stringify({
+          message: text,
+          source: "agent-room",
+          meeting_turns: turns,
+          topic: turns >= 2 ? text : undefined
+        })
+      });
+      await syncFeed();
+    } catch (err) {
+      alert(err.message);
+    }
+  });
+
+  el.roomClearBtn.addEventListener("click", () => {
+    state.hiddenSnapshot = new Set(state.hiddenIds);
+    state.feedItems.forEach((it) => state.hiddenIds.add(it.id));
+    el.roomRestoreBtn.hidden = false;
+    renderRoomFeed(state.feedItems);
+  });
+
+  el.roomRestoreBtn.addEventListener("click", () => {
+    state.hiddenIds = state.hiddenSnapshot ? new Set(state.hiddenSnapshot) : new Set();
+    state.hiddenSnapshot = null;
+    el.roomRestoreBtn.hidden = true;
+    renderRoomFeed(state.feedItems);
+  });
+
+  // Boot
+  const savedToken = getSessionToken();
+  if (savedToken) {
+    let savedUser = {};
+    try {
+      savedUser = JSON.parse(sessionStorage.getItem(KEYS.USER) || "{}");
+    } catch (_) {}
+    enterWorkspace(savedUser);
+  } else {
+    initGoogleButton();
+  }
+})();
