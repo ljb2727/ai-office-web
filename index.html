@@ -6,6 +6,7 @@
   <meta name="theme-color" content="#121212" />
   <meta name="color-scheme" content="dark" />
   <title>AI 비서실</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23181818'/%3E%3Ccircle cx='16' cy='16' r='6' fill='%230071fc'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" />
@@ -66,7 +67,7 @@
       </div>
 
       <!-- Tab 1: 비서실 지시 -->
-      <main id="panel-directive" class="panel">
+      <main id="panel-directive" class="panel panel-directive">
         <div class="directive-card">
           <div class="field-row">
             <label class="field-label" for="directive-input">지시 대상</label>
@@ -114,12 +115,12 @@
         <div id="directive-list" class="directive-list"></div>
       </main>
 
-      <!-- Tab 2: 에이전트 채팅방 -->
+      <!-- Tab 2: 에이전트 채팅방 (카톡 스타일 하단 입력창 고정) -->
       <main id="panel-room" class="panel panel-room" hidden>
         <div class="room-toolbar">
           <span class="poll-note">
             <span class="sync-dot" aria-hidden="true"></span>
-            <span>28초마다 피드 동기화</span>
+            <span>실시간 동기화 (25초)</span>
           </span>
           <div class="room-toolbar-actions">
             <button id="room-clear-btn" class="btn-ghost btn-sm" type="button">정리</button>
@@ -131,33 +132,33 @@
 
         <div class="composer-wrap">
           <div class="composer-controls">
-            <div class="mode-toggle" role="group" aria-label="질문 방식">
-              <button id="mode-single-btn" type="button" class="mode-btn active">1회 질문</button>
-              <button id="mode-meeting-btn" type="button" class="mode-btn">자동 회의</button>
+            <div class="composer-controls-left">
+              <div class="mode-toggle" role="group" aria-label="질문 방식">
+                <button id="mode-single-btn" type="button" class="mode-btn active">1회 질문</button>
+                <button id="mode-meeting-btn" type="button" class="mode-btn">자동 회의</button>
+              </div>
+              <div id="turns-pills" class="turns-pills" hidden>
+                <button type="button" class="turn-pill active" data-turns="4">4턴</button>
+                <button type="button" class="turn-pill" data-turns="6">6턴</button>
+                <button type="button" class="turn-pill" data-turns="8">8턴</button>
+              </div>
             </div>
-            <div id="turns-pills" class="turns-pills" hidden>
-              <button type="button" class="turn-pill active" data-turns="4">4턴</button>
-              <button type="button" class="turn-pill" data-turns="6">6턴</button>
-              <button type="button" class="turn-pill" data-turns="8">8턴</button>
-            </div>
-          </div>
-          <div class="composer-meta-row">
-            <p id="composer-guide" class="composer-guide">1회 질문 모드: 입력한 내용을 에이전트 채팅방에 바로 올립니다.</p>
-            <span class="kbd-hint desktop-only"><kbd>Enter</kbd> 전송</span>
+            <p id="composer-guide" class="composer-guide">1회 질문 모드</p>
           </div>
           <form id="room-form" class="room-form">
-            <textarea
-              id="room-input"
-              rows="1"
-              placeholder="에이전트에게 보낼 1회 질문을 입력하세요..."
-              required
-            ></textarea>
-            <button id="room-send-btn" type="submit" class="btn-primary btn-send" aria-label="전송">
-              <span>전송</span>
-              <svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path d="M8 12.5V3.5M4.5 7 8 3.5 11.5 7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-              </svg>
-            </button>
+            <div class="room-input-box">
+              <textarea
+                id="room-input"
+                rows="1"
+                placeholder="메시지를 입력하세요... (Enter 전송, Shift+Enter 줄바꿈)"
+                required
+              ></textarea>
+              <button id="room-send-btn" type="submit" class="btn-send-icon" aria-label="전송" title="전송 (Enter)">
+                <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M8 12.5V3.5M4.5 7 8 3.5 11.5 7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </button>
+            </div>
           </form>
         </div>
       </main>

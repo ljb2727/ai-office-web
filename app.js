@@ -20,8 +20,9 @@
     hiddenIds: new Set(),
     hiddenSnapshot: null,
     feedItems: [],
-    directiveTimer: null,
-    roomTimer: null,
+    renderedRoomIds: new Set(),
+    lastFeedSignature: "",
+    pollTimer: null,
     sendingDirective: false,
     sendingRoom: false
   };
@@ -132,6 +133,10 @@
     }
   }
 
+  function updateRoomSendState() {
+    el.roomSendBtn.disabled = state.sendingRoom || !el.roomInput.value.trim();
+  }
+
   function updateComposerUI() {
     const isMeeting = state.meetingMode === "meeting";
     el.modeSingleBtn.classList.toggle("active", !isMeeting);
@@ -144,16 +149,17 @@
 
     if (isMeeting) {
       el.composerGuide.textContent =
-        "자동 회의 모드 (" + state.meetingTurns + "턴): 메타 뮤즈 ↔ 피클 AI가 번갈아 " + state.meetingTurns + "턴 동안 논의합니다.";
+        "자동 회의 (" + state.meetingTurns + "턴 · 메타 뮤즈 ↔ 피클 AI)";
       el.roomInput.placeholder =
-        "자동 회의 주제를 입력하세요 (총 " + state.meetingTurns + "턴 · 메타 뮤즈 시작)...";
+        "자동 회의 주제를 입력하세요 (총 " + state.meetingTurns + "턴 · Enter 전송)...";
     } else {
-      el.composerGuide.textContent = "1회 질문 모드: 입력한 내용을 에이전트 채팅방에 바로 올립니다.";
-      el.roomInput.placeholder = "에이전트에게 보낼 1회 질문을 입력하세요... (Enter 전송)";
+      el.composerGuide.textContent = "1회 질문 · Enter 전송";
+      el.roomInput.placeholder = "메시지를 입력하세요... (Enter 전송, Shift+Enter 줄바꿈)";
     }
 
     sessionStorage.setItem(KEYS.MEETING_MODE, state.meetingMode);
     sessionStorage.setItem(KEYS.MEETING_TURNS, String(state.meetingTurns));
+    updateRoomSendState();
   }
 
   function renderDirectives(items) {
@@ -172,12 +178,22 @@
 
       const meta = document.createElement("div");
       meta.className = "directive-meta";
-      const targetLabel = it.source === "pickle" ? "피클 AI" : "메타 뮤즈";
+      const isPickle = it.source === "pickle";
+      const targetLabel = isPickle ? "피클 AI" : "메타 뮤즈";
+      const dotClass = isPickle ? "dot-pickle" : "dot-muse";
       const statusBadge =
         it.status === "done"
           ? '<span class="badge badge-done">답변 완료</span>'
           : '<span class="badge badge-pending">대기 중</span>';
-      meta.innerHTML = "<span>대상: " + targetLabel + " · " + formatTime(it.created_at) + "</span>" + statusBadge;
+      meta.innerHTML =
+        '<span class="directive-target-info"><span class="agent-dot ' +
+        dotClass +
+        '"></span>' +
+        targetLabel +
+        " · " +
+        formatTime(it.created_at) +
+        "</span>" +
+        statusBadge;
 
       const q = document.createElement("div");
       q.className = "directive-q";
@@ -207,9 +223,10 @@
     }
   }
 
-  function createAgentBubble(speaker, text, timeStr, item) {
+  function createAgentBubble(speaker, text, timeStr, item, isNew) {
     const row = document.createElement("div");
-    row.className = speaker === "user" ? "msg-row right" : "msg-row left";
+    row.className =
+      (speaker === "user" ? "msg-row right" : "msg-row left") + (isNew ? " is-new" : "");
 
     const avatar = document.createElement("div");
     avatar.className =
@@ -234,6 +251,9 @@
       head.appendChild(mBadge);
     }
 
+    const bubbleLine = document.createElement("div");
+    bubbleLine.className = "bubble-line";
+
     const bubble = document.createElement("div");
     bubble.className =
       "bubble " +
@@ -244,9 +264,13 @@
     timeEl.className = "msg-time";
     timeEl.textContent = timeStr;
 
+    bubbleLine.appendChild(bubble);
+    if (timeStr) {
+      bubbleLine.appendChild(timeEl);
+    }
+
     col.appendChild(head);
-    col.appendChild(bubble);
-    col.appendChild(timeEl);
+    col.appendChild(bubbleLine);
 
     if (speaker === "user") {
       row.appendChild(col);
@@ -258,19 +282,35 @@
     return row;
   }
 
-  function renderRoomFeed(items) {
+  function isNearBottom(container) {
+    return container.scrollHeight - container.scrollTop - container.clientHeight < 90;
+  }
+
+  function scrollChatToBottom() {
+    el.chatFeed.scrollTop = el.chatFeed.scrollHeight;
+  }
+
+  function renderRoomFeed(items, forceScroll) {
+    const shouldStickBottom = forceScroll || state.renderedRoomIds.size === 0 || isNearBottom(el.chatFeed);
     const visible = items.filter((it) => !state.hiddenIds.has(it.id));
     el.chatFeed.innerHTML = "";
 
     if (!visible.length) {
-      el.chatFeed.innerHTML = '<div class="empty-state">에이전트 채팅방에 대화가 없어요.<br />아래에서 질문이나 자동 회의를 시작해 보세요.</div>';
+      el.chatFeed.innerHTML =
+        '<div class="empty-state">에이전트 채팅방에 대화가 없어요.<br />아래 입력창에서 질문이나 자동 회의를 시작해 보세요.</div>';
       return;
     }
+
+    const hadRenderedBefore = state.renderedRoomIds.size > 0;
+    const nextRendered = new Set();
 
     visible.forEach((it) => {
       const isMeeting = Boolean(it.meeting_id);
       const turnIdx = it.turn_index || 1;
       const maxTurns = it.max_turns || 1;
+      const msgKey = it.id + ":q";
+      const replyKey = it.id + ":a";
+      nextRendered.add(msgKey);
 
       if (isMeeting && turnIdx >= 2) {
         const targetName = it.source === "pickle" ? "피클 AI" : "메타 뮤즈";
@@ -278,47 +318,65 @@
         badgeRow.className = "relay-badge-row";
         const badge = document.createElement("div");
         badge.className = "relay-badge";
-        badge.textContent =
-          "회의 " + turnIdx + "/" + maxTurns + " · " + targetName + "에게 전달 중";
+        badge.textContent = "회의 " + turnIdx + "/" + maxTurns + " · " + targetName + "에게 전달 중";
         badgeRow.appendChild(badge);
         el.chatFeed.appendChild(badgeRow);
       } else {
         const userText = isMeeting ? stripFirstTurnPrefix(it.message) : it.message;
-        el.chatFeed.appendChild(createAgentBubble("user", userText, formatTime(it.created_at), it));
+        const isNew = hadRenderedBefore && !state.renderedRoomIds.has(msgKey);
+        el.chatFeed.appendChild(createAgentBubble("user", userText, formatTime(it.created_at), it, isNew));
       }
 
       if (it.status === "done" && it.reply) {
+        nextRendered.add(replyKey);
         const responder = it.source === "pickle" ? "pickle" : "muse";
-        el.chatFeed.appendChild(createAgentBubble(responder, it.reply, formatTime(it.replied_at), it));
+        const isNew = hadRenderedBefore && !state.renderedRoomIds.has(replyKey);
+        el.chatFeed.appendChild(createAgentBubble(responder, it.reply, formatTime(it.replied_at), it, isNew));
       }
     });
 
-    el.chatFeed.scrollTop = el.chatFeed.scrollHeight;
+    state.renderedRoomIds = nextRendered;
+
+    if (shouldStickBottom) {
+      requestAnimationFrame(scrollChatToBottom);
+    }
   }
 
-  async function syncFeed() {
+  function computeFeedSignature(items) {
+    return (
+      JSON.stringify(
+        items.map((it) => [it.id, it.status, it.reply, it.acked, it.replied_at])
+      ) +
+      "|" +
+      Array.from(state.hiddenIds).sort().join(",")
+    );
+  }
+
+  async function syncFeed(forceRender) {
     try {
       const data = await apiFetch("/api/agent-chat/feed", { method: "GET" });
       const items = Array.isArray(data.items) ? data.items : [];
       state.feedItems = items;
       setStatusLine(items);
-      renderDirectives(items);
-      renderRoomFeed(items);
+
+      const sig = computeFeedSignature(items);
+      if (forceRender || sig !== state.lastFeedSignature) {
+        state.lastFeedSignature = sig;
+        renderDirectives(items);
+        renderRoomFeed(items, Boolean(forceRender));
+      }
     } catch (_) {}
   }
 
   function startPolling() {
     stopPolling();
-    syncFeed();
-    state.directiveTimer = setInterval(syncFeed, 25000);
-    state.roomTimer = setInterval(syncFeed, 28000);
+    syncFeed(true);
+    state.pollTimer = setInterval(() => syncFeed(false), 25000);
   }
 
   function stopPolling() {
-    if (state.directiveTimer) clearInterval(state.directiveTimer);
-    if (state.roomTimer) clearInterval(state.roomTimer);
-    state.directiveTimer = null;
-    state.roomTimer = null;
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    state.pollTimer = null;
   }
 
   function enterWorkspace(user) {
@@ -339,8 +397,10 @@
     el.panelDirective.hidden = !isDir;
     el.panelRoom.hidden = isDir;
     if (!isDir) {
-      el.chatFeed.scrollTop = el.chatFeed.scrollHeight;
-      el.roomInput.focus();
+      requestAnimationFrame(() => {
+        scrollChatToBottom();
+        el.roomInput.focus();
+      });
     }
   }
 
@@ -390,8 +450,8 @@
 
   function autoResizeTextarea(textarea) {
     textarea.style.height = "auto";
-    const nextHeight = Math.min(textarea.scrollHeight, 140);
-    textarea.style.height = Math.max(nextHeight, 44) + "px";
+    const nextHeight = Math.min(textarea.scrollHeight, 132);
+    textarea.style.height = Math.max(nextHeight, 34) + "px";
   }
 
   function submitFormProgrammatically(form) {
@@ -423,7 +483,7 @@
   el.tabDirective.addEventListener("click", () => switchTab("directive"));
   el.tabRoom.addEventListener("click", () => switchTab("room"));
   el.logoutBtn.addEventListener("click", () => logout());
-  el.directiveRefreshBtn.addEventListener("click", syncFeed);
+  el.directiveRefreshBtn.addEventListener("click", () => syncFeed(true));
 
   document.querySelectorAll(".pill-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -451,7 +511,7 @@
           meeting_turns: 1
         })
       });
-      await syncFeed();
+      await syncFeed(true);
     } catch (err) {
       el.directiveInput.value = text;
       alert(err.message);
@@ -479,7 +539,10 @@
     });
   });
 
-  el.roomInput.addEventListener("input", () => autoResizeTextarea(el.roomInput));
+  el.roomInput.addEventListener("input", () => {
+    autoResizeTextarea(el.roomInput);
+    updateRoomSendState();
+  });
 
   el.roomForm.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -488,7 +551,7 @@
     if (!text) return;
 
     state.sendingRoom = true;
-    el.roomSendBtn.disabled = true;
+    updateRoomSendState();
     el.roomInput.value = "";
     autoResizeTextarea(el.roomInput);
 
@@ -503,14 +566,14 @@
           topic: turns >= 2 ? text : undefined
         })
       });
-      await syncFeed();
+      await syncFeed(true);
     } catch (err) {
       el.roomInput.value = text;
       autoResizeTextarea(el.roomInput);
       alert(err.message);
     } finally {
       state.sendingRoom = false;
-      el.roomSendBtn.disabled = false;
+      updateRoomSendState();
       el.roomInput.focus();
     }
   });
@@ -519,18 +582,21 @@
     state.hiddenSnapshot = new Set(state.hiddenIds);
     state.feedItems.forEach((it) => state.hiddenIds.add(it.id));
     el.roomRestoreBtn.hidden = false;
-    renderRoomFeed(state.feedItems);
+    state.lastFeedSignature = computeFeedSignature(state.feedItems);
+    renderRoomFeed(state.feedItems, true);
   });
 
   el.roomRestoreBtn.addEventListener("click", () => {
     state.hiddenIds = state.hiddenSnapshot ? new Set(state.hiddenSnapshot) : new Set();
     state.hiddenSnapshot = null;
     el.roomRestoreBtn.hidden = true;
-    renderRoomFeed(state.feedItems);
+    state.lastFeedSignature = computeFeedSignature(state.feedItems);
+    renderRoomFeed(state.feedItems, true);
   });
 
   bindEnterSubmit(el.directiveInput, el.directiveForm);
   bindEnterSubmit(el.roomInput, el.roomForm);
+  updateRoomSendState();
 
   // Boot
   const savedToken = getSessionToken();
